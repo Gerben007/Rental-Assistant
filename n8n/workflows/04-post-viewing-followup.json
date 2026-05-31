@@ -1,0 +1,230 @@
+{
+  "name": "04 — Post-Viewing Follow-up",
+  "nodes": [
+    {
+      "id": "schedule-trigger",
+      "name": "Every 30 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0],
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 30 }]
+        }
+      }
+    },
+    {
+      "id": "find-post-viewing",
+      "name": "Find Applicants to Follow Up",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?status=eq.viewing_scheduled&viewing_datetime=lt.{{ new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString() }}&select=*,listings(property_name,address)",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "has-applicants",
+      "name": "Any Applicants?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.length }}",
+              "rightValue": 0,
+              "operator": { "type": "number", "operation": "gt" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "split-applicants",
+      "name": "Split Into Batches",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [660, -100],
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      }
+    },
+    {
+      "id": "claude-followup",
+      "name": "Generate Follow-up Email (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, -100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "max_tokens": 512,
+          "system": "You are a professional rental assistant for Petram Property Investments (Pty) Ltd. You write on behalf of the landlord.\nTask: Write a brief follow-up email to an applicant who recently viewed a property.\nRules:\n- Thank them for attending the viewing\n- Ask if they are still interested in applying\n- If interested, remind them to submit their outstanding documents (list provided)\n- Keep it short — 3 sentences maximum\n- Sign off: \"Petram Property Investments\"\n- Plain text only",
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Applicant name: {{ $json.full_name }}\nProperty: {{ $json.listings.property_name }}\nViewing date: {{ $json.viewing_datetime }}\nOutstanding documents: {{ Object.entries($json.postscreening_items || {}).filter(([k,v]) => !v.completed).map(([k,v]) => v.label).join(', ') || 'None outstanding' }}\nWrite the follow-up email."
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "send-followup",
+      "name": "Send Follow-up (Postmark)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, -100],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $('Split Into Batches').first().json.email }}",
+          "Subject": "=Following up on your viewing — {{ $('Split Into Batches').first().json.listings.property_name }} [REF:{{ $('Split Into Batches').first().json.listing_id }}-{{ $('Split Into Batches').first().json.id }}]",
+          "TextBody": "={{ $('Generate Follow-up Email (Claude)').first().json.content[0].text }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "update-status-post-viewing",
+      "name": "Update Status — Post Viewing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, -100],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?id=eq.{{ $('Split Into Batches').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "status": "post_viewing"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-followup-conversation",
+      "name": "Log Follow-up Conversation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, -100],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Split Into Batches').first().json.id }}",
+          "direction": "outbound",
+          "subject": "=Following up on your viewing — {{ $('Split Into Batches').first().json.listings.property_name }}",
+          "body": "={{ $('Generate Follow-up Email (Claude)').first().json.content[0].text }}"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Every 30 Minutes": {
+      "main": [
+        [{ "node": "Find Applicants to Follow Up", "type": "main", "index": 0 }]
+      ]
+    },
+    "Find Applicants to Follow Up": {
+      "main": [
+        [{ "node": "Any Applicants?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Any Applicants?": {
+      "main": [
+        [{ "node": "Split Into Batches", "type": "main", "index": 0 }],
+        []
+      ]
+    },
+    "Split Into Batches": {
+      "main": [
+        [{ "node": "Generate Follow-up Email (Claude)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Follow-up Email (Claude)": {
+      "main": [
+        [{ "node": "Send Follow-up (Postmark)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Follow-up (Postmark)": {
+      "main": [
+        [{ "node": "Update Status — Post Viewing", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Status — Post Viewing": {
+      "main": [
+        [{ "node": "Log Follow-up Conversation", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

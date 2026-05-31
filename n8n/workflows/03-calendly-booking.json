@@ -1,0 +1,132 @@
+{
+  "name": "03 — Calendly Booking",
+  "nodes": [
+    {
+      "id": "calendly-webhook",
+      "name": "Calendly Booking Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "parameters": {
+        "path": "calendly-booking",
+        "httpMethod": "POST",
+        "responseMode": "lastNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "parse-calendly",
+      "name": "Parse Calendly Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0],
+      "parameters": {
+        "jsCode": "const payload = $input.first().json;\nconst event = payload.payload || payload;\n\n// Calendly webhook structure\nconst invitee = event.invitee || {};\nconst scheduledEvent = event.scheduled_event || event.event || {};\n\nconst inviteeEmail = (invitee.email || '').toLowerCase();\nconst eventStartTime = scheduledEvent.start_time || null;\nconst eventUri = (scheduledEvent.uri || scheduledEvent.uuid || '').toString();\n\nreturn [{\n  json: {\n    invitee_email: inviteeEmail,\n    event_start_time: eventStartTime,\n    event_uri: eventUri,\n    raw: payload\n  }\n}];"
+      }
+    },
+    {
+      "id": "find-applicant",
+      "name": "Find Applicant by Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?email=eq.{{ $json.invitee_email }}&order=created_at.desc&limit=1&select=*,listings(property_name,address)",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "update-applicant",
+      "name": "Update Applicant — Viewing Scheduled",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 0],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?id=eq.{{ $('Find Applicant by Email').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "status": "viewing_scheduled",
+          "viewing_datetime": "={{ $('Parse Calendly Payload').first().json.event_start_time }}",
+          "calendly_event_id": "={{ $('Parse Calendly Payload').first().json.event_uri }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "notify-landlord-viewing",
+      "name": "Notify Landlord — Viewing Booked",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $env.LANDLORD_EMAIL }}",
+          "Subject": "=Viewing Booked — {{ $('Find Applicant by Email').first().json.full_name }} — {{ $('Find Applicant by Email').first().json.listings.property_name }}",
+          "TextBody": "=A viewing has been booked:\n\nApplicant: {{ $('Find Applicant by Email').first().json.full_name }}\nEmail: {{ $('Find Applicant by Email').first().json.email }}\nProperty: {{ $('Find Applicant by Email').first().json.listings.property_name }}\nAddress: {{ $('Find Applicant by Email').first().json.listings.address }}\nViewing: {{ $('Parse Calendly Payload').first().json.event_start_time }}\n\nView applicant: {{ $env.NEXT_PUBLIC_APP_URL }}/applicants/{{ $('Find Applicant by Email').first().json.id }}"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Calendly Booking Webhook": {
+      "main": [
+        [{ "node": "Parse Calendly Payload", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse Calendly Payload": {
+      "main": [
+        [{ "node": "Find Applicant by Email", "type": "main", "index": 0 }]
+      ]
+    },
+    "Find Applicant by Email": {
+      "main": [
+        [{ "node": "Update Applicant — Viewing Scheduled", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Applicant — Viewing Scheduled": {
+      "main": [
+        [{ "node": "Notify Landlord — Viewing Booked", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

@@ -1,0 +1,454 @@
+{
+  "name": "01 — New Application",
+  "nodes": [
+    {
+      "id": "webhook-trigger",
+      "name": "New Application Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "parameters": {
+        "path": "new-application",
+        "httpMethod": "POST",
+        "responseMode": "lastNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "fetch-listing",
+      "name": "Fetch Listing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/listings?id=eq.{{ $json.listing_id }}&select=*",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "run-prescreening",
+      "name": "Run Prescreening + Custom Rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "jsCode": "// Re-validate all prescreening rules server-side in n8n\nconst applicant = $('New Application Webhook').first().json.applicant;\nconst listingId = $('New Application Webhook').first().json.listing_id;\nconst clientResult = $('New Application Webhook').first().json.prescreening_result;\nconst listing = $('Fetch Listing').first().json;\nconst rules = listing.prescreening_rules;\nconst rent = listing.monthly_rent;\n\nconst failReasons = [];\n\n// Hard rules\nif ((applicant.gross_monthly_income || 0) < rent * rules.min_income_multiplier) {\n  failReasons.push('income_too_low');\n}\nif (!rules.employment_types_allowed.includes(applicant.employment_type)) {\n  failReasons.push('employment_type_not_allowed');\n}\nif (rules.max_occupants !== null && (applicant.num_occupants || 0) > rules.max_occupants) {\n  failReasons.push('too_many_occupants');\n}\nif (!rules.pets_allowed && applicant.has_pets) {\n  failReasons.push('pets_not_allowed');\n}\nif (!rules.smoking_allowed && applicant.smoking) {\n  failReasons.push('smoking_not_allowed');\n}\n\nconst hardPass = failReasons.length === 0;\n\n// Build postscreening snapshot\nconst checklist = listing.postscreening_checklist;\nconst items = {};\nconst docLabels = {\n  latest_payslip: 'Latest payslip',\n  bank_statements_3m: '3 months bank statements',\n  id_copy: 'ID copy',\n  bank_statements_6m: '6 months bank statements',\n  tax_assessments_2yr: '2 years tax assessments'\n};\nfor (const doc of checklist.required_docs) {\n  items[doc] = { label: docLabels[doc] || doc, required: true, completed: false };\n}\nif (applicant.employment_type === 'self_employed') {\n  for (const doc of checklist.self_employed_extra_docs) {\n    items[doc] = { label: docLabels[doc] || doc, required: true, completed: false };\n  }\n}\nif (checklist.tpn_check_required) {\n  items['tpn_check'] = { label: 'TPN RentCheck', required: true, completed: false };\n}\nif (checklist.reference_check_required) {\n  items['reference_check'] = { label: 'Reference check', required: false, completed: false };\n}\nif (checklist.landlord_interview_required) {\n  items['landlord_interview'] = { label: 'Landlord interview', required: false, completed: false };\n}\n\nconst requiredDocsList = checklist.required_docs.map(d => docLabels[d] || d);\nif (applicant.employment_type === 'self_employed') {\n  requiredDocsList.push(...checklist.self_employed_extra_docs.map(d => docLabels[d] || d));\n}\n\nreturn [{\n  json: {\n    applicant,\n    listing,\n    listing_id: listingId,\n    hard_pass: hardPass,\n    fail_reasons: failReasons,\n    custom_disqualifiers: rules.custom_disqualifiers || [],\n    postscreening_items: items,\n    required_docs_list: requiredDocsList,\n    checklist\n  }\n}];"
+      }
+    },
+    {
+      "id": "check-custom-disqualifiers",
+      "name": "Check Custom Disqualifiers (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "max_tokens": 256,
+          "system": "You are evaluating a rental application against custom disqualifier rules. Return ONLY valid JSON: {\"pass\": true/false, \"failed_rules\": [\"rule text if failed\"]}. Be strict: if a rule is ambiguous or the applicant profile is insufficient to confirm compliance, return pass: false.",
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Custom disqualifier rules:\n{{ $json.custom_disqualifiers.length > 0 ? $json.custom_disqualifiers.join('\\n') : 'NONE' }}\n\nApplicant profile:\nName: {{ $json.applicant.full_name }}\nEmployment: {{ $json.applicant.employment_type }}\nEmployer: {{ $json.applicant.employer_name }}\nIncome: R{{ $json.applicant.gross_monthly_income }}\nOccupants: {{ $json.applicant.num_occupants }}\nPets: {{ $json.applicant.has_pets }}\nSmoking: {{ $json.applicant.smoking }}\n\nIf no custom disqualifiers, return {\"pass\": true, \"failed_rules\": []}."
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "combine-results",
+      "name": "Combine Screening Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [880, 0],
+      "parameters": {
+        "jsCode": "const screening = $('Run Prescreening + Custom Rules').first().json;\nlet claudePass = true;\nlet claudeFailedRules = [];\n\ntry {\n  const claudeContent = $('Check Custom Disqualifiers (Claude)').first().json.content[0].text;\n  const parsed = JSON.parse(claudeContent);\n  claudePass = parsed.pass;\n  claudeFailedRules = parsed.failed_rules || [];\n} catch (e) {\n  // If Claude call failed or unparseable, proceed with hard rules only\n  claudePass = true;\n}\n\nconst overallPass = screening.hard_pass && claudePass;\nconst allFailReasons = [...screening.fail_reasons];\nif (claudeFailedRules.length > 0) {\n  allFailReasons.push(...claudeFailedRules.map(r => 'custom: ' + r));\n}\n\nreturn [{\n  json: {\n    ...screening,\n    overall_pass: overallPass,\n    all_fail_reasons: allFailReasons\n  }\n}];"
+      }
+    },
+    {
+      "id": "pass-fail-gate",
+      "name": "Pass or Fail?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1100, 0],
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict" },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.overall_pass }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "insert-declined",
+      "name": "Insert Declined Applicant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=representation" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "listing_id": "={{ $('Combine Screening Results').first().json.listing_id }}",
+          "full_name": "={{ $('Combine Screening Results').first().json.applicant.full_name }}",
+          "id_number": "={{ $('Combine Screening Results').first().json.applicant.id_number }}",
+          "email": "={{ $('Combine Screening Results').first().json.applicant.email }}",
+          "phone": "={{ $('Combine Screening Results').first().json.applicant.phone }}",
+          "gross_monthly_income": "={{ $('Combine Screening Results').first().json.applicant.gross_monthly_income }}",
+          "employment_type": "={{ $('Combine Screening Results').first().json.applicant.employment_type }}",
+          "employer_name": "={{ $('Combine Screening Results').first().json.applicant.employer_name }}",
+          "num_occupants": "={{ $('Combine Screening Results').first().json.applicant.num_occupants }}",
+          "has_pets": "={{ $('Combine Screening Results').first().json.applicant.has_pets }}",
+          "smoking": "={{ $('Combine Screening Results').first().json.applicant.smoking }}",
+          "desired_move_in": "={{ $('Combine Screening Results').first().json.applicant.desired_move_in }}",
+          "referral_source": "={{ $('Combine Screening Results').first().json.applicant.referral_source }}",
+          "status": "declined",
+          "prescreening_pass": false,
+          "prescreening_fail_reasons": "={{ $('Combine Screening Results').first().json.all_fail_reasons }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "claude-decline-email",
+      "name": "Generate Decline Email (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "max_tokens": 512,
+          "system": "You are a professional rental assistant for Petram Property Investments (Pty) Ltd, a private residential property company in Pretoria, South Africa. You write on behalf of the landlord.\nTask: Write a polite decline email to a rental applicant whose application was unsuccessful.\nRules:\n- Be brief and respectful\n- Do not reveal the specific rule(s) that failed or the applicant's figures\n- Do not use language that could constitute unfair discrimination under the Rental Housing Act or Constitution\n- Simply state that after reviewing their application, they do not meet the requirements for this property at this time\n- Wish them well\n- Sign off: \"Petram Property Investments\"\n- Plain text only, no markdown, no bullet points",
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Applicant name: {{ $('Combine Screening Results').first().json.applicant.full_name }}\nProperty: {{ $('Combine Screening Results').first().json.listing.property_name }}, {{ $('Combine Screening Results').first().json.listing.address }}\nMonthly rent: R{{ $('Combine Screening Results').first().json.listing.monthly_rent }}\nWrite the decline email."
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "send-decline-email",
+      "name": "Send Decline Email (Postmark)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1760, 200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $('Combine Screening Results').first().json.applicant.email }}",
+          "Subject": "=Your Application — {{ $('Combine Screening Results').first().json.listing.property_name }} [REF:{{ $('Combine Screening Results').first().json.listing_id }}-{{ $('Insert Declined Applicant').first().json.id }}]",
+          "TextBody": "={{ $('Generate Decline Email (Claude)').first().json.content[0].text }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "insert-qualified",
+      "name": "Insert Qualified Applicant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" },
+            { "name": "Prefer", "value": "return=representation" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "listing_id": "={{ $('Combine Screening Results').first().json.listing_id }}",
+          "full_name": "={{ $('Combine Screening Results').first().json.applicant.full_name }}",
+          "id_number": "={{ $('Combine Screening Results').first().json.applicant.id_number }}",
+          "email": "={{ $('Combine Screening Results').first().json.applicant.email }}",
+          "phone": "={{ $('Combine Screening Results').first().json.applicant.phone }}",
+          "gross_monthly_income": "={{ $('Combine Screening Results').first().json.applicant.gross_monthly_income }}",
+          "employment_type": "={{ $('Combine Screening Results').first().json.applicant.employment_type }}",
+          "employer_name": "={{ $('Combine Screening Results').first().json.applicant.employer_name }}",
+          "num_occupants": "={{ $('Combine Screening Results').first().json.applicant.num_occupants }}",
+          "has_pets": "={{ $('Combine Screening Results').first().json.applicant.has_pets }}",
+          "smoking": "={{ $('Combine Screening Results').first().json.applicant.smoking }}",
+          "desired_move_in": "={{ $('Combine Screening Results').first().json.applicant.desired_move_in }}",
+          "referral_source": "={{ $('Combine Screening Results').first().json.applicant.referral_source }}",
+          "status": "qualified",
+          "prescreening_pass": true,
+          "prescreening_fail_reasons": null,
+          "postscreening_items": "={{ $('Combine Screening Results').first().json.postscreening_items }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "claude-welcome-email",
+      "name": "Generate Welcome Email (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "max_tokens": 1024,
+          "system": "You are a professional rental assistant for Petram Property Investments (Pty) Ltd, a private residential property company in Pretoria, South Africa. You write on behalf of the landlord.\nTask: Write a welcome email to a qualified applicant confirming their application and outlining next steps.\nRules:\n- Confirm receipt\n- Proactively address anything in their profile that might generate questions (e.g. move-in date vs availability, employment type document requirements)\n- If they have pets and pets are allowed: acknowledge positively\n- List the required documents clearly\n- If self-employed, include the additional document requirements\n- Include the viewing booking link\n- If additional_instructions is non-empty, include that information naturally\n- Keep tone warm but professional\n- Sign off: \"Petram Property Investments\"\n- Plain text only, no markdown, no bullet points in the email body — write as prose paragraphs",
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Applicant name: {{ $('Combine Screening Results').first().json.applicant.full_name }}\nEmployment type: {{ $('Combine Screening Results').first().json.applicant.employment_type }}\nOccupants: {{ $('Combine Screening Results').first().json.applicant.num_occupants }}\nHas pets: {{ $('Combine Screening Results').first().json.applicant.has_pets }}\nSmoking: {{ $('Combine Screening Results').first().json.applicant.smoking }}\nDesired move-in: {{ $('Combine Screening Results').first().json.applicant.desired_move_in }}\nProperty: {{ $('Combine Screening Results').first().json.listing.property_name }}\nAddress: {{ $('Combine Screening Results').first().json.listing.address }}\nMonthly rent: R{{ $('Combine Screening Results').first().json.listing.monthly_rent }}\nDeposit: R{{ $('Combine Screening Results').first().json.listing.deposit }}\nAvailable from: {{ $('Combine Screening Results').first().json.listing.available_from || 'Immediately' }}\nUtilities: {{ $('Combine Screening Results').first().json.listing.utilities_included || 'Not specified' }}\nDescription: {{ $('Combine Screening Results').first().json.listing.description || '' }}\nRequired documents: {{ $('Combine Screening Results').first().json.required_docs_list.join(', ') }}\nAdditional instructions: {{ $('Combine Screening Results').first().json.checklist.additional_instructions || '' }}\nCalendly viewing link: {{ $('Combine Screening Results').first().json.listing.calendly_link || 'Will be provided shortly' }}\nWrite the welcome email."
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "send-welcome-email",
+      "name": "Send Welcome Email (Postmark)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1760, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $('Combine Screening Results').first().json.applicant.email }}",
+          "Subject": "=Your Application — {{ $('Combine Screening Results').first().json.listing.property_name }} [REF:{{ $('Combine Screening Results').first().json.listing_id }}-{{ $('Insert Qualified Applicant').first().json.id }}]",
+          "TextBody": "={{ $('Generate Welcome Email (Claude)').first().json.content[0].text }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-outbound-conversation",
+      "name": "Log Outbound Conversation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1980, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Insert Qualified Applicant').first().json.id }}",
+          "direction": "outbound",
+          "subject": "=Your Application — {{ $('Combine Screening Results').first().json.listing.property_name }} [REF:{{ $('Combine Screening Results').first().json.listing_id }}-{{ $('Insert Qualified Applicant').first().json.id }}]",
+          "body": "={{ $('Generate Welcome Email (Claude)').first().json.content[0].text }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "notify-landlord",
+      "name": "Notify Landlord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2200, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $env.LANDLORD_EMAIL }}",
+          "Subject": "=New qualified applicant: {{ $('Combine Screening Results').first().json.applicant.full_name }} — {{ $('Combine Screening Results').first().json.listing.property_name }}",
+          "TextBody": "=New qualified applicant received:\n\nName: {{ $('Combine Screening Results').first().json.applicant.full_name }}\nEmail: {{ $('Combine Screening Results').first().json.applicant.email }}\nProperty: {{ $('Combine Screening Results').first().json.listing.property_name }}\nIncome: R{{ $('Combine Screening Results').first().json.applicant.gross_monthly_income }} vs R{{ Math.round($('Combine Screening Results').first().json.listing.monthly_rent * $('Combine Screening Results').first().json.listing.prescreening_rules.min_income_multiplier) }} required\nEmployment: {{ $('Combine Screening Results').first().json.applicant.employment_type }}\nOccupants: {{ $('Combine Screening Results').first().json.applicant.num_occupants }}\n\nView applicant in dashboard: {{ $env.NEXT_PUBLIC_APP_URL }}/applicants/{{ $('Insert Qualified Applicant').first().json.id }}"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "New Application Webhook": {
+      "main": [
+        [{ "node": "Fetch Listing", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Listing": {
+      "main": [
+        [{ "node": "Run Prescreening + Custom Rules", "type": "main", "index": 0 }]
+      ]
+    },
+    "Run Prescreening + Custom Rules": {
+      "main": [
+        [{ "node": "Check Custom Disqualifiers (Claude)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Check Custom Disqualifiers (Claude)": {
+      "main": [
+        [{ "node": "Combine Screening Results", "type": "main", "index": 0 }]
+      ]
+    },
+    "Combine Screening Results": {
+      "main": [
+        [{ "node": "Pass or Fail?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Pass or Fail?": {
+      "main": [
+        [{ "node": "Insert Qualified Applicant", "type": "main", "index": 0 }],
+        [{ "node": "Insert Declined Applicant", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Declined Applicant": {
+      "main": [
+        [{ "node": "Generate Decline Email (Claude)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Decline Email (Claude)": {
+      "main": [
+        [{ "node": "Send Decline Email (Postmark)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Insert Qualified Applicant": {
+      "main": [
+        [{ "node": "Generate Welcome Email (Claude)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Welcome Email (Claude)": {
+      "main": [
+        [{ "node": "Send Welcome Email (Postmark)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Welcome Email (Postmark)": {
+      "main": [
+        [{ "node": "Log Outbound Conversation", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Outbound Conversation": {
+      "main": [
+        [{ "node": "Notify Landlord", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

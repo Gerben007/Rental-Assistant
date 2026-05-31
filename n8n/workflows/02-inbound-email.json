@@ -1,0 +1,377 @@
+{
+  "name": "02 — Inbound Email Reply",
+  "nodes": [
+    {
+      "id": "gmail-trigger",
+      "name": "Gmail — New Email",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [0, 0],
+      "credentials": {
+        "gmailOAuth2": { "id": "GMAIL_CREDENTIAL_ID", "name": "Gmail OAuth2 (info@petramproperties)" }
+      },
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyMinute", "minute": 2 }]
+        },
+        "filters": {},
+        "options": {}
+      }
+    },
+    {
+      "id": "parse-ref-tag",
+      "name": "Parse REF Tag",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0],
+      "parameters": {
+        "jsCode": "const email = $input.first().json;\nconst subject = email.subject || '';\nconst from = email.from || '';\n\n// Extract sender email\nconst senderMatch = from.match(/<([^>]+)>/) || [null, from.trim()];\nconst senderEmail = senderMatch[1]?.toLowerCase() || '';\n\n// Extract REF tag: [REF:{listing_id}-{applicant_id}]\nconst refMatch = subject.match(/\\[REF:([a-f0-9-]+)-([a-f0-9-]+)\\]/i);\n\nreturn [{\n  json: {\n    ...email,\n    sender_email: senderEmail,\n    has_ref: !!refMatch,\n    listing_id: refMatch ? refMatch[1] : null,\n    applicant_id: refMatch ? refMatch[2] : null,\n    has_attachments: Array.isArray(email.attachments) && email.attachments.length > 0\n  }\n}];"
+      }
+    },
+    {
+      "id": "has-ref-gate",
+      "name": "Has REF Tag?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 0],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $json.has_ref }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "lookup-by-email",
+      "name": "Lookup Applicant by Email",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 200],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?email=eq.{{ $json.sender_email }}&order=created_at.desc&limit=1&select=*",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "no-match-forward",
+      "name": "Forward to Landlord (No Match)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 400],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $env.LANDLORD_EMAIL }}",
+          "Subject": "=[FWD - No Match] {{ $('Parse REF Tag').first().json.subject }}",
+          "TextBody": "=Unmatched inbound email from: {{ $('Parse REF Tag').first().json.sender_email }}\n\nSubject: {{ $('Parse REF Tag').first().json.subject }}\n\n{{ $('Parse REF Tag').first().json.text || $('Parse REF Tag').first().json.snippet || '(No text body)' }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "fetch-applicant-listing",
+      "name": "Fetch Applicant + Listing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, -200],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?id=eq.{{ $json.applicant_id }}&select=*,listings(*)",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "has-attachments-gate",
+      "name": "Has Attachments?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [880, -200],
+      "parameters": {
+        "conditions": {
+          "conditions": [
+            {
+              "leftValue": "={{ $('Parse REF Tag').first().json.has_attachments }}",
+              "rightValue": true,
+              "operator": { "type": "boolean", "operation": "equals" }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "fetch-conversations",
+      "name": "Fetch Last 10 Conversations",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, -400],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations?applicant_id=eq.{{ $('Fetch Applicant + Listing').first().json.id }}&order=created_at.desc&limit=10&select=*",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "claude-reply",
+      "name": "Generate Reply (Claude)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, -400],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "max_tokens": 1024,
+          "system": "=You are a professional rental assistant for Petram Property Investments (Pty) Ltd, a private residential property company in Pretoria, South Africa. You answer applicant questions on behalf of the landlord.\nRules:\n- Answer ONLY from the property information provided. Do not invent or assume.\n- If you cannot answer from the provided information: say \"I'll check with the landlord and come back to you shortly.\" Do not guess.\n- Do not discuss other properties\n- Do not negotiate rent or deposit — say these are fixed if asked\n- Do not make commitments beyond what is in the property information\n- If the applicant seems to be withdrawing, acknowledge politely and wish them well\n- Be concise and professional\n- Sign off: \"Petram Property Investments\"\n- Plain text only, no markdown\n\nProperty information:\nName: {{ $('Fetch Applicant + Listing').first().json.listings.property_name }}\nAddress: {{ $('Fetch Applicant + Listing').first().json.listings.address }}\nRent: R{{ $('Fetch Applicant + Listing').first().json.listings.monthly_rent }}/month\nDeposit: R{{ $('Fetch Applicant + Listing').first().json.listings.deposit }}\nAvailable from: {{ $('Fetch Applicant + Listing').first().json.listings.available_from || 'Immediately' }}\nBedrooms: {{ $('Fetch Applicant + Listing').first().json.listings.bedrooms }}\nBathrooms: {{ $('Fetch Applicant + Listing').first().json.listings.bathrooms }}\nParking: {{ $('Fetch Applicant + Listing').first().json.listings.parking }}\nFurnished: {{ $('Fetch Applicant + Listing').first().json.listings.furnished }}\nUtilities: {{ $('Fetch Applicant + Listing').first().json.listings.utilities_included || 'Not specified' }}\nDescription: {{ $('Fetch Applicant + Listing').first().json.listings.description || '' }}\n\nApplicant status: {{ $('Fetch Applicant + Listing').first().json.status }}\nOutstanding documents: {{ Object.entries($('Fetch Applicant + Listing').first().json.postscreening_items || {}).filter(([k,v]) => !v.completed).map(([k,v]) => v.label).join(', ') || 'None' }}",
+          "messages": [
+            {
+              "role": "user",
+              "content": "=Conversation history (oldest first):\n{{ $('Fetch Last 10 Conversations').all().reverse().map(c => (c.json.direction === 'inbound' ? 'Applicant' : 'Assistant') + ': ' + (c.json.body || '')).join('\\n\\n') }}\n\nNew message from applicant:\n{{ $('Parse REF Tag').first().json.text || $('Parse REF Tag').first().json.snippet || '' }}\n\nWrite the reply."
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "send-reply",
+      "name": "Send Reply (Postmark)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, -400],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $('Fetch Applicant + Listing').first().json.email }}",
+          "Subject": "=Re: {{ $('Parse REF Tag').first().json.subject }}",
+          "TextBody": "={{ $('Generate Reply (Claude)').first().json.content[0].text }}",
+          "Headers": [
+            {
+              "Name": "In-Reply-To",
+              "Value": "={{ $('Parse REF Tag').first().json.messageId || '' }}"
+            },
+            {
+              "Name": "References",
+              "Value": "={{ $('Parse REF Tag').first().json.messageId || '' }}"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-inbound",
+      "name": "Log Inbound Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1760, -400],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Fetch Applicant + Listing').first().json.id }}",
+          "direction": "inbound",
+          "subject": "={{ $('Parse REF Tag').first().json.subject }}",
+          "body": "={{ $('Parse REF Tag').first().json.text || $('Parse REF Tag').first().json.snippet || '' }}",
+          "message_id": "={{ $('Parse REF Tag').first().json.messageId || null }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-outbound-reply",
+      "name": "Log Outbound Reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1980, -400],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Fetch Applicant + Listing').first().json.id }}",
+          "direction": "outbound",
+          "subject": "=Re: {{ $('Parse REF Tag').first().json.subject }}",
+          "body": "={{ $('Generate Reply (Claude)').first().json.content[0].text }}",
+          "in_reply_to": "={{ $('Parse REF Tag').first().json.messageId || null }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "docs-received-trigger",
+      "name": "Trigger Document Received Workflow",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, -200],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_BASE_URL }}/webhook/document-received",
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Fetch Applicant + Listing').first().json.id }}",
+          "applicant_email": "={{ $('Fetch Applicant + Listing').first().json.email }}",
+          "applicant_name": "={{ $('Fetch Applicant + Listing').first().json.full_name }}",
+          "listing_name": "={{ $('Fetch Applicant + Listing').first().json.listings.property_name }}",
+          "subject": "={{ $('Parse REF Tag').first().json.subject }}",
+          "body": "={{ $('Parse REF Tag').first().json.text || '' }}"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Gmail — New Email": {
+      "main": [
+        [{ "node": "Parse REF Tag", "type": "main", "index": 0 }]
+      ]
+    },
+    "Parse REF Tag": {
+      "main": [
+        [{ "node": "Has REF Tag?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Has REF Tag?": {
+      "main": [
+        [{ "node": "Fetch Applicant + Listing", "type": "main", "index": 0 }],
+        [{ "node": "Lookup Applicant by Email", "type": "main", "index": 0 }]
+      ]
+    },
+    "Lookup Applicant by Email": {
+      "main": [
+        [{ "node": "Forward to Landlord (No Match)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Applicant + Listing": {
+      "main": [
+        [{ "node": "Has Attachments?", "type": "main", "index": 0 }]
+      ]
+    },
+    "Has Attachments?": {
+      "main": [
+        [{ "node": "Fetch Last 10 Conversations", "type": "main", "index": 0 }],
+        [{ "node": "Trigger Document Received Workflow", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Last 10 Conversations": {
+      "main": [
+        [{ "node": "Generate Reply (Claude)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Generate Reply (Claude)": {
+      "main": [
+        [{ "node": "Send Reply (Postmark)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Send Reply (Postmark)": {
+      "main": [
+        [{ "node": "Log Inbound Message", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Inbound Message": {
+      "main": [
+        [{ "node": "Log Outbound Reply", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

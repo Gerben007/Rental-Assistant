@@ -1,0 +1,219 @@
+{
+  "name": "05 — Document Received",
+  "nodes": [
+    {
+      "id": "doc-webhook",
+      "name": "Document Received Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "parameters": {
+        "path": "document-received",
+        "httpMethod": "POST",
+        "responseMode": "lastNode",
+        "options": {}
+      }
+    },
+    {
+      "id": "fetch-applicant-doc",
+      "name": "Fetch Applicant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [220, 0],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?id=eq.{{ $json.applicant_id }}&select=*,listings(property_name)",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "update-docs-received",
+      "name": "Update Status — Docs Received",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/applicants?id=eq.{{ $('Fetch Applicant').first().json.id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "status": "docs_received"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "forward-to-landlord",
+      "name": "Forward Docs to Landlord",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $env.LANDLORD_EMAIL }}",
+          "Subject": "=[Docs Received] {{ $('Fetch Applicant').first().json.full_name }} — {{ $('Fetch Applicant').first().json.listings.property_name }}",
+          "TextBody": "=Documents received from applicant:\n\nApplicant: {{ $('Fetch Applicant').first().json.full_name }}\nEmail: {{ $('Fetch Applicant').first().json.email }}\nProperty: {{ $('Fetch Applicant').first().json.listings.property_name }}\n\nOriginal email subject: {{ $('Document Received Webhook').first().json.subject }}\n\n{{ $('Document Received Webhook').first().json.body }}\n\nView applicant: {{ $env.NEXT_PUBLIC_APP_URL }}/applicants/{{ $('Fetch Applicant').first().json.id }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "acknowledge-applicant",
+      "name": "Acknowledge Applicant",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.postmarkapp.com/email",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "X-Postmark-Server-Token", "value": "={{ $env.POSTMARK_SERVER_TOKEN }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "From": "info@petramproperties.co.za",
+          "To": "={{ $('Fetch Applicant').first().json.email }}",
+          "Subject": "=Documents Received — {{ $('Fetch Applicant').first().json.listings.property_name }} [REF:{{ $('Fetch Applicant').first().json.listing_id }}-{{ $('Fetch Applicant').first().json.id }}]",
+          "TextBody": "=Dear {{ $('Fetch Applicant').first().json.full_name }},\n\nThank you, we have received your documents. We will review them and be in touch shortly.\n\nPetram Property Investments"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-inbound-docs",
+      "name": "Log Inbound (Docs)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1100, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Fetch Applicant').first().json.id }}",
+          "direction": "inbound",
+          "subject": "={{ $('Document Received Webhook').first().json.subject }}",
+          "body": "=[Documents received] {{ $('Document Received Webhook').first().json.body || '' }}"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "log-outbound-ack",
+      "name": "Log Outbound (Acknowledgement)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SUPABASE_URL }}/rest/v1/conversations",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "apikey", "value": "={{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Authorization", "value": "=Bearer {{ $env.SUPABASE_SERVICE_ROLE_KEY }}" },
+            { "name": "Content-Type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "body": {
+          "applicant_id": "={{ $('Fetch Applicant').first().json.id }}",
+          "direction": "outbound",
+          "subject": "=Documents Received — {{ $('Fetch Applicant').first().json.listings.property_name }}",
+          "body": "=Dear {{ $('Fetch Applicant').first().json.full_name }},\n\nThank you, we have received your documents. We will review them and be in touch shortly.\n\nPetram Property Investments"
+        },
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Document Received Webhook": {
+      "main": [
+        [{ "node": "Fetch Applicant", "type": "main", "index": 0 }]
+      ]
+    },
+    "Fetch Applicant": {
+      "main": [
+        [{ "node": "Update Status — Docs Received", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Status — Docs Received": {
+      "main": [
+        [{ "node": "Forward Docs to Landlord", "type": "main", "index": 0 }]
+      ]
+    },
+    "Forward Docs to Landlord": {
+      "main": [
+        [{ "node": "Acknowledge Applicant", "type": "main", "index": 0 }]
+      ]
+    },
+    "Acknowledge Applicant": {
+      "main": [
+        [{ "node": "Log Inbound (Docs)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Log Inbound (Docs)": {
+      "main": [
+        [{ "node": "Log Outbound (Acknowledgement)", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

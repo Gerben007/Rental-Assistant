@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/client";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { useRouter } from "next/navigation";
+import { useToast } from "@/hooks/use-toast";
 import type { PostscreeningItems } from "@/lib/types";
 import { CheckSquare } from "lucide-react";
 
@@ -17,20 +18,27 @@ export default function PostscreeningChecklist({ applicantId, items: initialItem
   const [items, setItems] = useState<PostscreeningItems>(initialItems);
   const [saving, setSaving] = useState<string | null>(null);
   const router = useRouter();
+  const { toast } = useToast();
 
   const completedCount = Object.values(items).filter((i) => i.completed).length;
   const totalCount = Object.keys(items).length;
 
   async function toggle(key: string, checked: boolean) {
     setSaving(key);
+    const previous = items;
     const updated = { ...items, [key]: { ...items[key], completed: checked } };
     setItems(updated);
     const supabase = createClient();
-    await supabase
+    const { error } = await supabase
       .from("applicants")
       .update({ postscreening_items: updated })
       .eq("id", applicantId);
     setSaving(null);
+    if (error) {
+      setItems(previous);
+      toast({ title: "Failed to save checklist", description: error.message, variant: "destructive" });
+      return;
+    }
     router.refresh();
   }
 

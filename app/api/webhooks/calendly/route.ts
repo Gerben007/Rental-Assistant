@@ -28,6 +28,13 @@ export async function POST(request: NextRequest) {
   const timestamp = tPart.slice(2);
   const expectedSig = v1Part.slice(3);
 
+  // Reject replayed webhooks — Calendly's t is a Unix timestamp in ms
+  const toleranceMs = 5 * 60 * 1000;
+  const ts = Number(timestamp);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > toleranceMs) {
+    return NextResponse.json({ error: "Signature timestamp outside tolerance" }, { status: 401 });
+  }
+
   const toSign = `${timestamp}.${body}`;
   const computed = createHmac("sha256", signingKey).update(toSign).digest("hex");
 

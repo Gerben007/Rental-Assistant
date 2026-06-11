@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { formatCurrency } from "@/lib/utils";
+import { useToast } from "@/hooks/use-toast";
 import { STATUS_LABELS, EMPLOYMENT_TYPE_LABELS } from "@/lib/types";
 import type { Applicant, ApplicantStatus, Listing } from "@/lib/types";
 import { CheckCircle, XCircle, TrendingUp, TrendingDown } from "lucide-react";
@@ -27,22 +28,32 @@ export default function ApplicantDetail({ applicant, listing }: ApplicantDetailP
   const [notes, setNotes] = useState(applicant.notes ?? "");
   const [savingNotes, setSavingNotes] = useState(false);
   const router = useRouter();
+  const { toast } = useToast();
 
   const minIncome = listing.monthly_rent * listing.prescreening_rules.min_income_multiplier;
   const incomeOk = (applicant.gross_monthly_income ?? 0) >= minIncome;
 
   async function updateStatus(newStatus: ApplicantStatus) {
+    const previousStatus = status;
     setStatus(newStatus);
     const supabase = createClient();
-    await supabase.from("applicants").update({ status: newStatus }).eq("id", applicant.id);
+    const { error } = await supabase.from("applicants").update({ status: newStatus }).eq("id", applicant.id);
+    if (error) {
+      setStatus(previousStatus);
+      toast({ title: "Failed to update status", description: error.message, variant: "destructive" });
+      return;
+    }
     router.refresh();
   }
 
   async function saveNotes() {
     setSavingNotes(true);
     const supabase = createClient();
-    await supabase.from("applicants").update({ notes }).eq("id", applicant.id);
+    const { error } = await supabase.from("applicants").update({ notes }).eq("id", applicant.id);
     setSavingNotes(false);
+    if (error) {
+      toast({ title: "Failed to save notes", description: error.message, variant: "destructive" });
+    }
   }
 
   return (

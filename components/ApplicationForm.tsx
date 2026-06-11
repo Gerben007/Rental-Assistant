@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -11,6 +11,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Checkbox } from "@/components/ui/checkbox";
 import { evaluatePrescreening } from "@/lib/prescreening";
+import { isValidSaId } from "@/lib/sa-id";
 import { formatCurrency } from "@/lib/utils";
 import type { Listing } from "@/lib/types";
 import { AlertCircle } from "lucide-react";
@@ -33,6 +34,16 @@ const applicationSchema = z.object({
   popia_consent: z.literal(true, { errorMap: () => ({ message: "You must consent to continue" }) }),
 });
 
+function makeApplicationSchema(requireSaId: boolean) {
+  return applicationSchema.superRefine((data, ctx) => {
+    if (requireSaId && !data.id_number) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id_number"], message: "SA ID number is required" });
+    } else if (data.id_number && !isValidSaId(data.id_number)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["id_number"], message: "Enter a valid 13-digit SA ID number" });
+    }
+  });
+}
+
 type ApplicationFormValues = z.infer<typeof applicationSchema>;
 
 interface ApplicationFormProps {
@@ -45,8 +56,13 @@ export default function ApplicationForm({ listing }: ApplicationFormProps) {
   const [serverError, setServerError] = useState<string | null>(null);
   const [screeningErrors, setScreeningErrors] = useState<string[]>([]);
 
+  const schema = useMemo(
+    () => makeApplicationSchema(listing.prescreening_rules.require_sa_id),
+    [listing.prescreening_rules.require_sa_id]
+  );
+
   const { register, handleSubmit, setValue, control, formState: { errors } } = useForm<ApplicationFormValues>({
-    resolver: zodResolver(applicationSchema),
+    resolver: zodResolver(schema),
     defaultValues: {
       has_pets: false,
       smoking: false,
@@ -64,7 +80,10 @@ export default function ApplicationForm({ listing }: ApplicationFormProps) {
   const smoking = useWatch({ control, name: "smoking" });
 
   useEffect(() => {
-    if (!income || !employmentType) return;
+    if (!income || !employmentType) {
+      setScreeningErrors([]);
+      return;
+    }
     const result = evaluatePrescreening(
       {
         gross_monthly_income: income ?? 0,
